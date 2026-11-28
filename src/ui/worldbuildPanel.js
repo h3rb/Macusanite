@@ -43,6 +43,7 @@ import {
   restoreSnapshot, pushHistoryStep,
   CARD_MIN_W, CARD_MIN_H, CARD_MAX_W, CARD_MAX_H,
 } from '../lib/worldbuild.js';
+import { slugify } from '../lib/path.js';
 import { buildCanvasSvg, buildCanvasMermaid, canvasExportName } from '../lib/worldbuildExport.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -1097,7 +1098,7 @@ export function createWorldbuildPanel({ app, root }) {
   const selectionCount = el('span', { class: 'wb-selection-count', text: '' });
   const selectionGroupBtn = el('button', {
     class: 'btn btn-ghost btn-mini', type: 'button', text: 'Group',
-    title: 'Stack the selected cards into a new group',
+    title: 'Box the selected cards into a new group, leaving them where they stand',
     onclick: () => groupSelected(),
   });
   const selectionPinBtn = el('button', {
@@ -2813,6 +2814,47 @@ export function createWorldbuildPanel({ app, root }) {
     syncHistoryButtons();
     closeMenu();
   }
+
+  // Delete belongs to the canvas whenever a set of cards is picked: the dialog
+  // names every note before anything leaves the vein, so a stray keypress can
+  // never take cards away unseen. Text boxes keep their own Delete and
+  // Backspace, and an open menu or dialog owns the key while it is up.
+  document.addEventListener('keydown', (event) => {
+    if (!model) return;
+    // Delete and Backspace are one gesture here: whatever a keyboard calls the
+    // key, the picked cards go through the same list and the same confirmation
+    // the card menu's Delete row opens.
+    if (event.key !== 'Delete' && event.key !== 'Backspace') return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (menuEl || submenuEl || document.querySelector('dialog.md-dialog')) return;
+    // The key belongs to the canvas only while the canvas is the view on
+    // screen: with the reader or the editor showing, or the window narrowed to
+    // another pane, Delete is that pane's business and never reaches a set of
+    // cards behind it.
+    if (!root.isConnected || !stage.clientWidth || !stage.clientHeight) return;
+    const target = event.target instanceof Element ? event.target : null;
+    // A press anywhere outside this panel — the markdown editor, the vault
+    // tree's filter, a dialog, the title bar — is not the canvas's to take.
+    if (target && target !== document.body && target !== document.documentElement && !root.contains(target)) return;
+    const field = event.target instanceof Element
+      ? event.target.closest('input, textarea, select, [contenteditable="true"]')
+      : null;
+    // A field the reader can see is the one that owns the key, so a title or a
+    // prose box being typed in keeps its own Delete. A card's prose textarea
+    // stays in the DOM and can hold focus after an edit, but it is hidden once
+    // editing ends — hidden, it is not where anything is being written, so the
+    // key belongs to the canvas and the selection.
+    if (field && field.offsetParent !== null) return;
+    // The picked set answers first, exactly as it does in the menu; with no
+    // selection the card the key was pressed in is the one it would delete.
+    const focusedCard = event.target instanceof Element ? event.target.closest('.wb-card') : null;
+    const focusedAnchor = focusedCard ? model.notes[Number(focusedCard.dataset.note)]?.anchor : null;
+    const targets = selected.size ? [...selected] : focusedAnchor ? [focusedAnchor] : [];
+    if (!targets.length) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void deleteNotes(targets);
+  }, true);
 
   // While the canvas is the visible view it owns Ctrl+Z outright — even with
   // an empty stack, which does nothing. The app's own undo reverts file
@@ -4802,6 +4844,140 @@ export function createWorldbuildPanel({ app, root }) {
     const input = cardEls[index]?.querySelector('.wb-card-title');
     input?.focus();
     input?.select();
+  }
+
+  /**
+   * “Title (copy)”, then “Title (copy 2)”, … — a free title *and* a free anchor,
+   * so a copy never lands on a heading the vein already has.
+   */
+  function copyNoteTitle(notes, title) {
+    const base = String(title ?? '').trim() || 'Note';
+    const taken = new Set((notes ?? []).map((note) => String(note?.title ?? '').trim().toLowerCase()));
+    const anchors = new Set((notes ?? []).map((note) => note.anchor));
+    for (let n = 1; ; n += 1) {
+      const candidate = n === 1 ? `${base} (copy)` : `${base} (copy ${n})`;
+      if (taken.has(candidate.toLowerCase())) continue;
+      if (anchors.has(slugify(candidate))) continue;
+      return candidate;
+    }
+  }
+
+  /**
+   * The first free place for a copy: beside its original, then below it, then
+   * a ring further out — never on top of a card that is already there.
+   */
+  function copySpot(from, size, occupied) {
+    const free = (at) => !occupied.some((other) => at.x < other.x + other.width && at.x + size.width > other.x
+      && at.y < other.y + other.height && at.y + size.height > other.y);
+    const stepX = size.width + GAP_X;
+    const stepY = size.height + GAP_Y;
+    for (let ring = 1; ring <= 6; ring += 1) {
+      for (const [dx, dy] of [[ring * stepX, 0], [0, ring * stepY], [ring * stepX, ring * stepY]]) {
+        const at = { x: Math.round(from.x + dx), y: Math.round(from.y + dy) };
+        if (free(at)) return at;
+      }
+    }
+    return { x: Math.round(from.x + stepX), y: Math.round(from.y) };
+  }
+
+  /**
+   * Copy cards into the same vein. A copy carries the prose, type, fields,
+   * colour, image, card mode, height choice and measured size of the card it
+   * came from, takes the title “<name> (copy)”, lands in the first free place
+   * beside its original, and joins the group its original is in unless that
+   * group is locked. One press copies a whole picked set, and the copies are
+   * written in one step, the way adding a card is.
+   */
+  function duplicateNotes(anchors) {
+    if (!model || !currentPath || !anchors.length) return;
+    const notes = model.notes ?? [];
+    const indexes = anchors
+      .map((anchor) => notes.findIndex((note) => note.anchor === anchor))
+      .filter((index) => index >= 0);
+    if (!indexes.length) return;
+    // What each copy inherits is read before anything is added: places, sizes,
+    // the look of the card, its stored fields and the group it stands in.
+    const occupied = notes.map((note, index) => rectOf(index));
+    const sources = indexes.map((index) => {
+      const note = notes[index];
+      const rect = rectOf(index);
+      const type = nodeTypes[note.anchor] ?? null;
+      return {
+        note,
+        rect,
+        type,
+        fields: { ...(fieldValues[note.anchor] ?? {}) },
+        color: nodeColors[note.anchor] ?? null,
+        image: nodeImages[note.anchor] ?? null,
+        mode: cardModes[note.anchor] ?? null,
+        size: cardSizes[note.anchor] ?? null,
+        dims: cardDims[note.anchor] ?? null,
+        group: groupOf(note.anchor),
+      };
+    });
+    // The copies are planned before the step is opened, so its “before” state
+    // can record them as absent: undo takes the cards and their prose away,
+    // and redo writes them both back.
+    const planned = [];
+    const seen = [...notes];
+    for (const source of sources) {
+      const title = copyNoteTitle(seen, source.note.title);
+      const plan = { title, anchor: slugify(title) };
+      seen.push(plan);
+      planned.push(plan);
+    }
+    const before = canvasSnapshot(false, null, planned.map((plan) => plan.anchor));
+    const made = [];
+    for (const [index, source] of sources.entries()) {
+      const added = addNote(model, {
+        title: planned[index].title,
+        level: source.note.level,
+        body: source.note.body,
+      });
+      model = added.model;
+      made.push({ copy: model.notes[added.index], source });
+    }
+    commit();
+    const nextGroups = { ...groups };
+    let joined = false;
+    for (const { copy, source } of made) {
+      const typeId = source.type ?? nodeTypeOf(nodeTypes, source.note.anchor).id;
+      if (source.type) nodeTypes = app.setWorldNodeType(currentPath, copy.anchor, source.type) ?? nodeTypes;
+      if (source.color) nodeColors = app.setWorldNodeColor(currentPath, copy.anchor, source.color) ?? nodeColors;
+      if (source.image) nodeImages = app.setWorldNodeImage(currentPath, copy.anchor, source.image) ?? nodeImages;
+      if (source.mode) cardModes = app.setWorldCardMode(currentPath, copy.anchor, source.mode) ?? cardModes;
+      if (source.size) cardSizes = app.setWorldCardSize(currentPath, copy.anchor, source.size) ?? cardSizes;
+      if (source.dims) cardDims = app.setWorldCardDims(currentPath, copy.anchor, source.dims) ?? cardDims;
+      for (const [fieldId, raw] of Object.entries(source.fields)) {
+        const spec = nodeFields(typeId).find((field) => field.id === fieldId);
+        if (!spec || raw === '') continue;
+        // A table field is stored as JSON text, but its setter takes the grid.
+        let value = raw;
+        if (spec.kind === 'table') {
+          try { value = JSON.parse(raw); } catch { continue; }
+        }
+        fieldValues = app.setWorldNodeField(currentPath, copy.anchor, typeId, fieldId, value) ?? fieldValues;
+      }
+      const spot = copySpot(source.rect, source.rect, occupied);
+      occupied.push({ ...spot, width: source.rect.width, height: source.rect.height });
+      positions.set(copy.anchor, spot);
+      const group = source.group && !isGroupLocked(source.group) ? nextGroups[source.group.id] : null;
+      if (group) {
+        nextGroups[group.id] = { ...group, members: [...group.members, copy.anchor] };
+        joined = true;
+      }
+    }
+    if (joined) groups = app.saveWorldGroups(currentPath, nextGroups) ?? nextGroups;
+    savePositions();
+    pushStep(before, made.length === 1
+      ? `Duplicate “${sources[0].note.title}”`
+      : `Duplicate ${made.length} cards`);
+    build();
+    const message = made.length === 1
+      ? `Duplicated as “${made[0].copy.title}”`
+      : `Duplicated ${made.length} cards`;
+    app.toast(message, 'ok', 1600);
+    announce(message);
   }
 
   /**
@@ -7082,7 +7258,7 @@ export function createWorldbuildPanel({ app, root }) {
     selectionGroupBtn.textContent = `Group ${count}`;
     selectionGroupBtn.title = locked
       ? `${locked} selected card${locked === 1 ? ' is' : 's are'} locked — group its unlocked cards instead`
-      : `Stack the ${count} selected cards into a new group`;
+      : `Box the ${count} selected cards into a new group where they stand`;
     // Pinning is all-or-nothing: a set with any free card pins the rest, a
     // set already pinned in full unpins.
     selectionPinBtn.textContent = unpinned ? `Pin ${unpinned}` : `Unpin ${count}`;
@@ -7871,19 +8047,33 @@ export function createWorldbuildPanel({ app, root }) {
    * with it. The whole set is one canvas step, with the removed notes carried
    * in its snapshot so undo can put both the prose and the cards back.
    */
-  async function deleteSelectedNotes() {
+  function deleteSelectedNotes() {
+    return deleteNotes([...selected]);
+  }
+
+  /**
+   * Delete the given cards, asking once — and naming each one in the dialog, so
+   * the reader sees exactly which notes would leave the vein. Called by the
+   * selection bar, the card menu and the Delete key alike.
+   */
+  async function deleteNotes(chosen) {
     if (!currentPath || !model) return;
-    const anchors = [...selected].filter((anchor) => endpointKnown(anchor));
+    const anchors = (chosen ?? []).filter((anchor) => endpointKnown(anchor));
     const deletable = anchors.filter((anchor) => !isContentLocked(anchor));
     const lockedCount = anchors.length - deletable.length;
     if (!deletable.length) {
       app.toast('Every selected card is locked — unlock it before deleting', 'warn', 2400);
       return;
     }
+    // A long sweep is summarised rather than made into a wall of rows; the
+    // count in the title and on the button always speaks for all of them.
+    const listing = deletable.slice(0, 12).map((anchor) => `“${noteTitle(anchor)}”`);
+    if (deletable.length > listing.length) listing.push(`…and ${deletable.length - listing.length} more`);
     const confirmed = await askConfirm({
       title: `Delete ${deletable.length} note${deletable.length === 1 ? '' : 's'}?`,
       message: `Their prose is removed from this vein's markdown. One undo restores the cards and their prose${lockedCount ? `; ${lockedCount} locked card${lockedCount === 1 ? ' stays' : 's stay'} on the canvas` : ''}.`,
       confirmLabel: `Delete ${deletable.length}`,
+      items: listing,
     });
     if (!confirmed) {
       announce('Delete cancelled');
@@ -7911,8 +8101,9 @@ export function createWorldbuildPanel({ app, root }) {
     announce(message);
   }
 
-  /** Stack the selected nodes into a column at the first one's position, and
-   * open a coloured box around them. A grouping that covers a whole group
+  /** Open a coloured box around the selected cards exactly where they stand:
+   * grouping never moves what was picked. Anything else left standing inside
+   * that box steps out of it instead. A grouping that covers a whole group
    * nests it instead of dissolving it; partial picks are pulled out of
    * their groups, which dissolve below two members left behind. */
   function groupSelected() {
@@ -7961,15 +8152,11 @@ export function createWorldbuildPanel({ app, root }) {
         children: whole,
       };
       groups = app.saveWorldGroups(currentPath, next) ?? next;
+      clearGroupFootprint(id);
     } else {
-      // A flat group of loose cards stacks them into a column from the first
-      // pick, so a fresh group reads as one column like a card's field list.
-      const origin = positionOf(picked[0].index);
-      let stackY = origin.y;
-      picked.forEach((note) => {
-        positions.set(note.anchor, { x: origin.x, y: stackY });
-        stackY += (rectOf(note.index).height || CARD_H) + GAP_Y;
-      });
+      // A flat group of loose cards keeps every card where it stands: the box
+      // is drawn around the arrangement the reader already made, because
+      // grouping must not shuffle a map that was laid out by hand.
       const next = {};
       for (const [id, group] of Object.entries(groups)) {
         const rest = group.members.filter((a) => !pickedAnchors.has(a));
@@ -7978,12 +8165,111 @@ export function createWorldbuildPanel({ app, root }) {
       const id = `g${Date.now().toString(36)}`;
       next[id] = { id, color: GROUP_DEFAULT_COLOR, name: nextGroupName(), members: picked.map((note) => note.anchor) };
       groups = app.saveWorldGroups(currentPath, next) ?? next;
+      clearGroupFootprint(id);
     }
     selected = new Set();
     savePositions();
     build();
     app.toast(`Grouped ${picked.length} notes`, 'ok', 1500);
     announce(`Grouped ${picked.length} notes`);
+  }
+
+  /** The rectangle a group's box is drawn with: its cards' hull plus the padded
+   * border that makes the box read as a box. */
+  function groupFrameRect(box, group) {
+    const top = group?.layout === 'progression' ? 30 : BOX_PAD;
+    return {
+      x: box.x - BOX_PAD,
+      y: box.y - top,
+      width: box.width + BOX_PAD * 2,
+      height: box.height + top + BOX_PAD,
+    };
+  }
+
+  /**
+   * A group is the rectangle its own cards make, so a card or a group left
+   * standing inside that rectangle would be swallowed by a box it does not
+   * belong to. Grouping never moves the picked cards: everything else caught
+   * inside the new box steps just clear of it, by the shortest way out. A card
+   * a pin, a lock or a freeze holds in place stays where it is, and a group
+   * holding such a card stays whole rather than being torn apart.
+   */
+  function clearGroupFootprint(groupId) {
+    const group = groups?.[groupId];
+    const box = group ? groupBox(group) : null;
+    if (!box) return;
+    const notes = model?.notes ?? [];
+    const members = effectiveMembers(group);
+    const target = groupFrameRect(box, group);
+    const margin = 24;
+    const overlaps = (a, b) =>
+      a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+    const movable = (anchor) =>
+      !members.has(anchor) && !isAnchorLocked(anchor) && !isAnchorFrozen(anchor) && !isAnchorPinned(anchor);
+    /** The frame a unit occupies: its cards' hull inside that unit's padding. */
+    const frameOf = (anchors, pad) => {
+      const rects = [];
+      for (const anchor of anchors) {
+        const index = notes.findIndex((note) => note.anchor === anchor);
+        if (index >= 0) rects.push(rectOf(index));
+      }
+      if (!rects.length) return null;
+      const x = Math.min(...rects.map((rect) => rect.x));
+      const y = Math.min(...rects.map((rect) => rect.y));
+      const width = Math.max(...rects.map((rect) => rect.x + rect.width)) - x;
+      const height = Math.max(...rects.map((rect) => rect.y + rect.height)) - y;
+      return {
+        x: x - pad.side,
+        y: y - pad.top,
+        width: width + pad.side * 2,
+        height: height + pad.top + pad.bottom,
+      };
+    };
+    const shift = (anchors, dx, dy) => {
+      for (const anchor of anchors) {
+        const index = notes.findIndex((note) => note.anchor === anchor);
+        if (index < 0) continue;
+        const at = positions.get(anchor) ?? positionOf(index);
+        positions.set(anchor, { x: Math.round(at.x + dx), y: Math.round(at.y + dy) });
+      }
+    };
+    // A group moves whole, so a free group is one unit to push rather than its
+    // cards one at a time. Only outermost groups are units: a nested group
+    // rides along with the parent that holds it, and every card a group holds
+    // is counted as that group's, never pushed twice.
+    const parents = parentOf();
+    const grouped = new Set();
+    const units = [];
+    for (const other of Object.values(groups ?? {})) {
+      const anchors = [...effectiveMembers(other)];
+      anchors.forEach((anchor) => grouped.add(anchor));
+      if (other.id === group.id || other.pinned || parents.has(other.id)) continue;
+      if (!anchors.length || anchors.some((anchor) => !movable(anchor))) continue;
+      units.push({
+        anchors,
+        pad: { side: BOX_PAD, top: other.layout === 'progression' ? 30 : BOX_PAD, bottom: BOX_PAD },
+      });
+    }
+    for (const note of notes) {
+      if (grouped.has(note.anchor) || !movable(note.anchor)) continue;
+      units.push({ anchors: [note.anchor], pad: { side: 0, top: 0, bottom: 0 } });
+    }
+    for (const unit of units) {
+      const frame = frameOf(unit.anchors, unit.pad);
+      if (!frame || !overlaps(frame, target)) continue;
+      // Every way out, and never off the canvas's top-left corner. On a tie a
+      // sideways step wins, so a card is pushed aside before it is pushed down.
+      const ways = [
+        { dx: target.x + target.width + margin - frame.x, dy: 0 },
+        { dx: target.x - margin - (frame.x + frame.width), dy: 0 },
+        { dx: 0, dy: target.y + target.height + margin - frame.y },
+        { dx: 0, dy: target.y - margin - (frame.y + frame.height) },
+      ].filter((way) => frame.x + way.dx >= 4 && frame.y + way.dy >= 4);
+      if (!ways.length) continue;
+      const cost = (way) => Math.abs(way.dx) + Math.abs(way.dy) + (way.dy ? 0.5 : 0);
+      const way = ways.reduce((pick, option) => (cost(option) < cost(pick) ? option : pick));
+      shift(unit.anchors, way.dx, way.dy);
+    }
   }
 
   /** The lowest "Group N" no group is using, so no two groups share a name
@@ -9787,6 +10073,68 @@ export function createWorldbuildPanel({ app, root }) {
     else delete next[group.id];
     groups = app.saveWorldGroups(currentPath, next) ?? next;
     return group;
+  }
+
+  /**
+   * The card menu's own “Remove from Group” row: a grouped card, or a whole
+   * selection of grouped ones, leaves its box without a trip into the Group
+   * submenu. A card that is not in a group adds nothing, and a locked group
+   * keeps what it holds — the row stays visible but disabled, so the reason is
+   * legible rather than the action quietly missing.
+   */
+  function removeFromGroupItems(anchor) {
+    if (!anchor || !model) return [];
+    const set = selected.has(anchor) && selected.size > 1 ? [...selected] : [anchor];
+    const targets = set
+      .map((target) => ({ anchor: target, group: groupOf(target) }))
+      .filter((entry) => entry.group);
+    if (!targets.length) return [];
+    const movable = targets.filter((entry) => !isGroupLocked(entry.group) && !isAnchorLocked(entry.anchor));
+    const names = [...new Set(targets.map((entry) => entry.group.name || 'the group'))];
+    const title = !movable.length
+      ? 'Locked group contents cannot be removed'
+      : movable.length === 1
+        ? `Take “${noteTitle(movable[0].anchor)}” out of ${movable[0].group.name || 'its group'} — every other card stays put`
+        : `Take ${movable.length} selected cards out of ${names.length === 1 ? names[0] : 'their groups'} — every other card stays put`;
+    return [el('button', {
+      class: 'wb-menu-item',
+      type: 'button',
+      text: 'Remove from Group',
+      title,
+      disabled: movable.length ? undefined : true,
+      onclick: () => {
+        closeMenu();
+        removeFromGroups(movable.map((entry) => entry.anchor));
+      },
+    })];
+  }
+
+  /** Take a card, or a whole selection of them, out of its group in one step. */
+  function removeFromGroups(anchors) {
+    const targets = anchors.filter((anchor) => {
+      const group = groupOf(anchor);
+      return Boolean(group) && !isGroupLocked(group) && !isAnchorLocked(anchor);
+    });
+    if (!targets.length) return;
+    const names = [...new Set(targets.map((anchor) => groupOf(anchor).name || 'the group'))];
+    const who = targets.length === 1 ? `“${noteTitle(targets[0])}”` : `${targets.length} cards`;
+    const where = names.length === 1 ? names[0] : 'their groups';
+    let left = [];
+    step(() => {
+      left = targets.map((anchor) => removeFromGroup(anchor)).filter(Boolean);
+      if (!left.length) return;
+      savePositions();
+      build();
+    }, `Remove ${who} from ${where}`);
+    if (!left.length) return;
+    // Groups left with fewer than two cards dissolve, and the toast says so —
+    // counted once each, however many cards left the same group.
+    const dissolved = [...new Set(left.map((group) => group.id))].filter((id) => !groups[id]);
+    const message = dissolved.length
+      ? `${who} left ${where} — ${dissolved.length === 1 ? 'the group is gone' : 'the groups are gone'}`
+      : `${who} left ${where}`;
+    app.toast(message, 'ok', 1600);
+    announce(message);
   }
 
   /** A note's title, for the menus and toasts about membership. */
@@ -11668,6 +12016,16 @@ export function createWorldbuildPanel({ app, root }) {
           input.select();
         },
       }));
+      const copyTargets = selected.has(anchor) && selected.size > 1 ? [...selected] : [anchor];
+      const copyable = copyTargets.filter((target) => model.notes.some((note) => note.anchor === target));
+      items.push(el('button', {
+        class: 'wb-menu-item', type: 'button',
+        text: copyable.length > 1 ? `Duplicate ${copyable.length} cards` : 'Duplicate',
+        title: copyable.length > 1
+          ? `Copy ${copyable.length} cards beside their originals — each copy’s title gains “(copy)”`
+          : 'Copy this card beside it — the copy’s title gains “(copy)”, with its prose, type, fields, colour, image and size',
+        onclick: () => { closeMenu(); duplicateNotes(copyable); },
+      }));
       if (cardIndex >= 0) {
         const outlineMenu = submenuItem('Outline', outlineMenuItems(cardIndex), `Level ${model.notes[cardIndex].level}`);
         items.push(anchorLocked ? disableSubmenu(outlineMenu, lockedContentNote) : outlineMenu);
@@ -11853,16 +12211,18 @@ export function createWorldbuildPanel({ app, root }) {
       }
       items.push(submenuItem('Group', groupItems));
       if (!isGroupLocked(group)) items.push(...addToGroupItems(anchor));
-    } else {
-      const groupButton = el('button', {
+    } else {      const groupButton = el('button', {
         class: 'wb-menu-item', type: 'button', text: 'Group',
-        title: selected.size < 2 ? 'Select at least two nodes (Ctrl+click)' : `Stack ${selected.size} selected notes into a column`,
+        title: selected.size < 2 ? 'Select at least two nodes (Ctrl+click)' : `Box ${selected.size} selected notes into a new group where they stand`,
         onclick: () => { closeMenu(); groupSelected(); },
       });
       if (selected.size < 2) groupButton.disabled = true;
       items.push(groupButton);
       items.push(...addToGroupItems(anchor));
     }
+    // A grouped card — or a whole selection of grouped ones — steps out of its
+    // box straight from the canvas, not only from inside the Group submenu.
+    items.push(...removeFromGroupItems(anchor));
     if (selected.size >= 2) {
       const movableCount = [...selected].filter((anchor) => !isAnchorLocked(anchor)).length;
       const canAlign = movableCount >= 2;
@@ -11901,6 +12261,21 @@ export function createWorldbuildPanel({ app, root }) {
         : `${movableCount} of ${selected.size} cards`;
       const layoutMenu = submenuItem('Align & distribute', layoutItems, layoutValue);
       items.push(canAlign ? layoutMenu : disableSubmenu(layoutMenu, alignLockNote));
+    }
+    // Deleting from the canvas asks first, with every note it would take named
+    // in the dialog — the same list the Delete key and the selection bar show.
+    const deleteTargets = anchor && !(selected.has(anchor) && selected.size > 1) ? [anchor] : [...selected];
+    const deletableTargets = deleteTargets.filter((target) => !isContentLocked(target));
+    if (deleteTargets.length) {
+      items.push(el('button', {
+        class: 'wb-menu-item', type: 'button',
+        text: deleteTargets.length > 1 ? `Delete ${deleteTargets.length} notes…` : 'Delete note…',
+        title: deletableTargets.length
+          ? `Remove ${deleteTargets.length === 1 ? 'this note' : `these ${deleteTargets.length} notes`} from the vein — the list of what goes comes first`
+          : 'Every card here is locked — unlock it before deleting',
+        disabled: deletableTargets.length ? undefined : true,
+        onclick: () => { closeMenu(); void deleteNotes(deleteTargets); },
+      }));
     }
     if (selected.size) {
       items.push(el('button', {

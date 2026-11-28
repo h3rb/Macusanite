@@ -81,8 +81,12 @@ export function truncate(value, max = 48) {
   return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
-/** A yes/no dialog, used before anything is deleted. */
-export function askConfirm({ title, message, confirmLabel = 'Delete', danger = true }) {
+/**
+ * A yes/no dialog, used before anything is deleted. `items` names exactly what
+ * the answer would act on — one row per line — so a delete is never a blind
+ * “are you sure”.
+ */
+export function askConfirm({ title, message, confirmLabel = 'Delete', danger = true, items = null }) {
   return new Promise((resolve) => {
     for (const stale of document.querySelectorAll('dialog.md-dialog')) stale.remove();
     const dialog = el('dialog', { class: 'md-dialog' });
@@ -98,6 +102,9 @@ export function askConfirm({ title, message, confirmLabel = 'Delete', danger = t
       el('form', { method: 'dialog', class: 'md-dialog-form' }, [
         el('h2', { class: 'md-dialog-title', text: title }),
         el('p', { class: 'md-hint', text: message }),
+        Array.isArray(items) && items.length
+          ? el('ul', { class: 'md-dialog-list' }, items.map((item) => el('li', { text: String(item) })))
+          : null,
         el('div', { class: 'md-dialog-actions' }, [
           el('button', { type: 'button', class: 'btn', text: 'Cancel', title: 'Close without making changes', onclick: () => finish(false) }),
           el('button', { type: 'submit', class: `btn ${danger ? 'btn-warn' : 'btn-primary'}`, text: confirmLabel, title: confirmLabel }),

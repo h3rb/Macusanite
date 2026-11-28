@@ -2184,6 +2184,21 @@ dialog::backdrop {
   margin: 0;
 }
 
+/* What a confirmation would act on, one row per item: a delete names the
+   cards it takes, so the answer is never a guess. */
+.md-dialog-list {
+  margin: 0;
+  padding: 8px 10px 8px 26px;
+  max-height: 34vh;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-sunken, rgba(0, 0, 0, 0.18));
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
 .settings-dialog {
   width: min(760px, 94vw);
   max-height: 86vh;
