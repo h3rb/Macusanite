@@ -24,3 +24,12 @@ reference-vault/.macusanite/index.json
 *.key
 *.key.pub
 .tauri/
+# A Linux build staged inside the checkout: a copy of the tree with its own
+# release/ and target/ output. Building.md builds it in the WSL home instead,
+# but a staging copy here is generated either way and must never be committed.
+.linux-release-build/
+# Scratch from checking the app by hand: a throwaway vault to drop files into,
+# and screenshots taken for a report. Project images live under assets/ and
+# src-tauri/icons/, never at the checkout root.
+.drag-drop-test-vault/
+/*.png
