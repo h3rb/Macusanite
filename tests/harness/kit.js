@@ -8,8 +8,8 @@
  * harness's virtual vault. Those live here once; each check script supplies
  * only what it asserts.
  *
- * Nothing here is imported by the application: `?wb-smoke=…` loads a script in
- * development, and a production build drops the import with it.
+ * Nothing here is imported by the application: `?wb-smoke=…` and `?wb-perf=…`
+ * load a script in development, and a production build drops the import with it.
  */
 
 /* ------------------------------------------------------ the virtual vault -- */

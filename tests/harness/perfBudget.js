@@ -20,7 +20,7 @@
  * at icon zoom, a bounded batch layer of wire paths at icon zoom (one per tone
  * and state, sixteen at most) instead of one per connector, a first frame of
  * the canvas under 1.5s, and a pan that holds 30 frames a second
- * at either zoom. Everything here is one number per thing that would otherwise
+ * at icon zoom. Everything here is one number per thing that would otherwise
  * rot silently: a new per-card node, a per-wire path, a full rebuild per tick.
  */
 import { zoomMode } from '../../src/lib/worldbuild.js';
