@@ -580,6 +580,17 @@ button.vault-identity[aria-expanded='true'] {
   font-size: 10px;
 }
 
+/* The Save buttons are shown only while the draft differs from the file on
+ * disk. A clean vein has nothing for them to do, so they stay out of the
+ * toolbar until there is a save to make. */
+.save-button {
+  display: none;
+}
+
+body.is-dirty .save-button {
+  display: inline-flex;
+}
+
 .nav-trail {
   display: flex;
   gap: 5px;
@@ -6129,7 +6140,12 @@ body.is-touch-canvas .wb-stage.is-forge-zoom .wb-link-handle-core {
 }
 
 .wb-rel-contains,
-.wb-rel-contained-by {
+.wb-rel-contained-by,
+.wb-rel-transforms,
+.wb-rel-transforms-into,
+.wb-rel-transforms-from,
+.wb-rel-converts-into,
+.wb-rel-converts-from {
   --wb-weight: 3px;
 }
 

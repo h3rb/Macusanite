@@ -1098,7 +1098,7 @@ const app = {
       // Whatever was open before is gone, and with it any question about it.
       clearClash('another vein was opened');
       state.draft = text;
-      state.dirty = false;
+      markDirty(false);
       state.lockedBlocked = [];
       state.lockedNotice = '';
       state.current.headings = buildDocumentIndex({ [normalized]: text })[0]?.headings ?? [];
@@ -1384,6 +1384,22 @@ const app = {
     state.world[path] = { ...record, bondNotes: cleanBondNotes(bondNotes) };
     app.scheduleStatePersist();
     return state.world[path].bondNotes;
+  },
+
+  /**
+   * Replace the whole asserted-bond and bond-note maps for one vein. Used by
+   * the canvas when one gesture moves or removes several bonds at once, so
+   * the write lands as a single change.
+   */
+  saveWorldBonds(path, relations, bondNotes) {
+    if (!path) return null;
+    state.world[path] = {
+      ...state.world[path],
+      relations: { ...(relations ?? {}) },
+      bondNotes: cleanBondNotes(bondNotes ?? {}),
+    };
+    app.scheduleStatePersist();
+    return { relations: state.world[path].relations, bondNotes: state.world[path].bondNotes };
   },
 
   /**
@@ -3189,6 +3205,9 @@ const app = {
 /* ── implementation details ───────────────────────────────────────────── */
 
 function markDirty(dirty) {
+  // Save is an action, not a fixture: a clean vein has nothing to save, and
+  // the toolbar buttons follow the same flag the navbar's dirty dot reads.
+  document.body.classList.toggle('is-dirty', Boolean(dirty));
   if (state.dirty === dirty) return;
   state.dirty = dirty;
   chrome?.renderNavbar();

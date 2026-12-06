@@ -5,7 +5,7 @@ import {
   noteEdges, hierarchyEdges, noteStats, countWords, DEFAULT_LEVEL,
   normalizeTag, addNoteTags, removeNoteTag, tagRecord, tagTarget,
   RELATION_KINDS, DEFAULT_RELATION, relationKind, relationKey,
-  setRelation, dropRelations, relationOf, groupEndpoint, groupRelationEdges, bondEdges,
+  setRelation, dropRelations, removeBonds, retargetBond, relationOf, groupEndpoint, groupRelationEdges, bondEdges,
   NODE_TYPES, DEFAULT_NODE_TYPE, nodeType, nodeTypeOf, setNodeType,
   NODE_FIELDS, nodeFields, nodeFieldOf, setNodeField, dropNodeField, fieldRangeHint, UNIT_SUGGESTIONS, normalizeUnit, rememberUnit, UNIT_VOCABULARY_LIMIT, unitSuggestions,
   blankTable, normalizeTable, serializeTable, tableText, tableSummary, TABLE_MAX_COLUMNS, TABLE_MAX_ROWS, TABLE_CELL_MAX_LENGTH, TABLE_ALIGNMENTS,
@@ -433,6 +433,18 @@ test('relationship kinds run weakest-first, in inverse pairs', () => {
   assert.equal(relationKind('referenced-by').label, 'Referenced By');
   assert.equal(relationKind('references').rank, relationKind('member-of').rank);
   assert.ok(ids.indexOf('references') > ids.indexOf('associate'));
+  // Transformations and conversions name their inverse pairs in both
+  // directions, and sit with the structural bonds at rank 3.
+  assert.equal(relationKind('transforms').label, 'Transforms');
+  assert.equal(relationKind('transforms-into').label, 'Transforms Into');
+  assert.equal(relationKind('transforms-into').inverse, 'transforms-from');
+  assert.equal(relationKind('transforms-from').inverse, 'transforms-into');
+  assert.equal(relationKind('converts-into').label, 'Converts Into');
+  assert.equal(relationKind('converts-into').inverse, 'converts-from');
+  assert.equal(relationKind('converts-from').inverse, 'converts-into');
+  assert.equal(relationKind('transforms').rank, relationKind('contains').rank);
+  assert.ok(ids.indexOf('transforms') > ids.indexOf('child'));
+  assert.ok(ids.indexOf('converts-into') < ids.indexOf('controls'));
   // Affects pairs causation: above Controls, below Ally and Foe.
   assert.equal(relationKind('affects').inverse, 'affected-by');
   assert.ok(relationKind('affects').rank > relationKind('controls').rank);
@@ -444,6 +456,36 @@ test('relationship kinds run weakest-first, in inverse pairs', () => {
   assert.equal(last.id, 'foe');
   assert.ok(last.rank > secondLast.rank);
   assert.ok(secondLast.rank >= relationKind('controls').rank);
+});
+
+test('removeBonds drops both directions and the notes that explained them', () => {
+  const relations = { 'a->b': 'ally', 'b->c': 'foe', 'c->a': 'parent' };
+  const bondNotes = { 'a->b': 'why a and b', 'b->c': 'why b and c', 'c->a': 'why c and a' };
+  const after = removeBonds(relations, bondNotes, [{ from: 'b', to: 'a' }]);
+  assert.deepEqual(after.relations, { 'b->c': 'foe', 'c->a': 'parent' });
+  assert.deepEqual(after.bondNotes, { 'b->c': 'why b and c', 'c->a': 'why c and a' });
+  assert.equal(after.removed, 1);
+  // A pair with nothing stored leaves both maps exactly as they were.
+  const same = removeBonds(relations, bondNotes, [{ from: 'x', to: 'y' }]);
+  assert.equal(same.relations, relations);
+  assert.equal(same.bondNotes, bondNotes);
+  assert.equal(same.removed, 0);
+});
+
+test('retargetBond moves one end and keeps the stored direction and note', () => {
+  const moved = retargetBond({ 'a->b': 'parent' }, { 'a->b': 'because' }, 'a', 'b', 'from', 'c');
+  assert.deepEqual(moved.relations, { 'c->b': 'parent' });
+  assert.deepEqual(moved.bondNotes, { 'c->b': 'because' });
+  assert.equal(moved.from, 'c');
+  assert.equal(moved.to, 'b');
+  assert.equal(moved.key, 'c->b');
+  // A bond drawn right-to-left still moves the connector end the reader picked.
+  assert.deepEqual(retargetBond({ 'b->a': 'parent' }, {}, 'a', 'b', 'from', 'c').relations, { 'b->c': 'parent' });
+  assert.deepEqual(retargetBond({ 'b->a': 'parent' }, {}, 'a', 'b', 'to', 'c').relations, { 'c->a': 'parent' });
+  // The ends may never meet, and a retarget never overwrites an existing bond.
+  assert.equal(retargetBond({ 'a->b': 'parent' }, {}, 'a', 'b', 'from', 'b'), null);
+  assert.equal(retargetBond({ 'a->b': 'parent', 'c->b': 'ally' }, {}, 'a', 'b', 'from', 'c'), null);
+  assert.equal(retargetBond({}, {}, 'a', 'b', 'from', 'c'), null);
 });
 
 test('UI association kinds are available in the relationship table', () => {

@@ -600,6 +600,14 @@ export const RELATION_KINDS = [
   { id: 'template', label: 'Template', rank: 2 },
   { id: 'parent', label: 'Parent', inverse: 'child', rank: 2 },
   { id: 'child', label: 'Child', inverse: 'parent', rank: 2 },
+  // A transformation states that one thing becomes another: a plain
+  // Transforms bond, or the directional pair naming what it turns into or
+  // came from. Conversion is the same shape for a change of form.
+  { id: 'transforms', label: 'Transforms', rank: 3 },
+  { id: 'transforms-into', label: 'Transforms Into', inverse: 'transforms-from', rank: 3 },
+  { id: 'transforms-from', label: 'Transforms From', inverse: 'transforms-into', rank: 3 },
+  { id: 'converts-into', label: 'Converts Into', inverse: 'converts-from', rank: 3 },
+  { id: 'converts-from', label: 'Converts From', inverse: 'converts-into', rank: 3 },
   { id: 'contains', label: 'Contains', inverse: 'contained-by', rank: 3 },
   { id: 'contained-by', label: 'Contained By', inverse: 'contains', rank: 3 },
   { id: 'controls', label: 'Controls', inverse: 'controlled-by', rank: 4 },
@@ -2834,6 +2842,82 @@ export function dropRelations(relations = {}, endpoint) {
     if (ends && (ends.from === endpoint || ends.to === endpoint)) delete next[key];
   }
   return next;
+}
+
+/**
+ * Remove the stored bonds that join the given endpoint pairs, whichever way
+ * each bond was written, and the notes that explained them. The pairs name a
+ * connector's ends, not a stored key, so a bond drawn right-to-left goes just
+ * as cleanly as one drawn left-to-right.
+ *
+ * @returns {{relations: object, bondNotes: object, removed: number}} new maps,
+ *   or the ones given back unchanged when nothing matched
+ */
+export function removeBonds(relations = {}, bondNotes = {}, pairs = []) {
+  let nextRelations = relations;
+  let nextNotes = bondNotes;
+  let removed = 0;
+  for (const pair of pairs ?? []) {
+    if (!pair?.from || !pair?.to || pair.from === pair.to) continue;
+    const forward = relationKey(pair.from, pair.to);
+    const reverse = relationKey(pair.to, pair.from);
+    const keys = [forward, reverse].filter((key) => key in (nextRelations ?? {}));
+    if (!keys.length) continue;
+    if (nextRelations === relations) nextRelations = { ...relations };
+    for (const key of keys) {
+      delete nextRelations[key];
+      removed += 1;
+    }
+    if (nextNotes?.[forward] || nextNotes?.[reverse]) {
+      if (nextNotes === bondNotes) nextNotes = { ...(bondNotes ?? {}) };
+      delete nextNotes[forward];
+      delete nextNotes[reverse];
+    }
+  }
+  return { relations: nextRelations, bondNotes: nextNotes, removed };
+}
+
+/**
+ * Move one end of a stored bond onto another endpoint, keeping the bond's
+ * direction, kind and note. `end` names the connector's own end — `'from'`
+ * or `'to'` — so a bond drawn right-to-left still moves the end the reader
+ * picked. Returns null when the bond is missing, the ends would meet, or the
+ * target already carries an asserted bond with the other end (a retarget
+ * never silently replaces a relationship).
+ *
+ * @returns {{relations: object, bondNotes: object, from: string, to: string,
+ *   key: string}|null} the new maps, the connector's new ends and the stored
+ *   key it now uses
+ */
+export function retargetBond(relations = {}, bondNotes = {}, from, to, end, target) {
+  if (!from || !to || from === to || !target || target === from || target === to) return null;
+  if (end !== 'from' && end !== 'to') return null;
+  const forward = relationKey(from, to);
+  const reverse = relationKey(to, from);
+  const storedKey = forward in relations ? forward : reverse in relations ? reverse : null;
+  if (!storedKey) return null;
+  const ends = splitRelationKey(storedKey);
+  if (!ends) return null;
+  const oldEndpoint = end === 'from' ? from : to;
+  const nextStoredFrom = ends.from === oldEndpoint ? target : ends.from;
+  const nextStoredTo = ends.to === oldEndpoint ? target : ends.to;
+  if (nextStoredFrom === nextStoredTo) return null;
+  const nextKey = relationKey(nextStoredFrom, nextStoredTo);
+  if (nextKey in relations || relationKey(nextStoredTo, nextStoredFrom) in relations) return null;
+  const nextRelations = { ...relations, [nextKey]: relations[storedKey] };
+  delete nextRelations[storedKey];
+  const note = bondNotes?.[storedKey] ?? bondNotes?.[relationKey(ends.to, ends.from)] ?? '';
+  const nextNotes = { ...(bondNotes ?? {}) };
+  delete nextNotes[storedKey];
+  delete nextNotes[relationKey(ends.to, ends.from)];
+  if (note) nextNotes[nextKey] = note;
+  return {
+    relations: nextRelations,
+    bondNotes: nextNotes,
+    from: end === 'from' ? target : from,
+    to: end === 'to' ? target : to,
+    key: nextKey,
+  };
 }
 
 /**

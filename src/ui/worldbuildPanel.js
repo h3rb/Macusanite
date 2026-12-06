@@ -18,7 +18,7 @@ import {
   noteEdges, noteStats, countWords, DEFAULT_LEVEL,
   normalizeTag, addNoteTags, removeNoteTag, tagRecord, tagTarget,
   RELATION_KINDS, DEFAULT_RELATION, relationOf, relationKind, relationKey, groupEndpoint,
-  bondEdges, cleanBondNotes, BOND_NOTE_MAX,
+  bondEdges, cleanBondNotes, BOND_NOTE_MAX, removeBonds, retargetBond,
   NODE_TYPES, nodeType, nodeTypeOf, nodeFields, nodeFieldOf, fieldRangeHint, unitSuggestions,
   blankTable, normalizeTable, tableSummary,
   markdownTables, tableCaptionOf, replaceTableCaption, syncTableMarkdown,
@@ -1785,7 +1785,7 @@ export function createWorldbuildPanel({ app, root }) {
       }),
       moreButton,
       el('button', {
-        class: 'btn btn-primary btn-mini', type: 'button', text: 'Save',
+        class: 'btn btn-primary btn-mini save-button', type: 'button', text: 'Save',
         title: 'Save this vein (Ctrl+S)',
         onclick: () => app.saveCurrent(),
       }),
@@ -2815,10 +2815,11 @@ export function createWorldbuildPanel({ app, root }) {
     closeMenu();
   }
 
-  // Delete belongs to the canvas whenever a set of cards is picked: the dialog
-  // names every note before anything leaves the vein, so a stray keypress can
-  // never take cards away unseen. Text boxes keep their own Delete and
-  // Backspace, and an open menu or dialog owns the key while it is up.
+  // Delete belongs to the canvas whenever a set of cards or a set of wires is
+  // picked: the dialog names every note or curve before anything leaves the
+  // vein, so a stray keypress can never take one away unseen. Text boxes keep
+  // their own Delete and Backspace, and an open menu or dialog owns the key
+  // while it is up.
   document.addEventListener('keydown', (event) => {
     if (!model) return;
     // Delete and Backspace are one gesture here: whatever a keyboard calls the
@@ -2845,7 +2846,15 @@ export function createWorldbuildPanel({ app, root }) {
     // editing ends — hidden, it is not where anything is being written, so the
     // key belongs to the canvas and the selection.
     if (field && field.offsetParent !== null) return;
-    // The picked set answers first, exactly as it does in the menu; with no
+    // Picked wires answer first: a click on a curve is the selection the key
+    // acts on, through the same confirmation the wire menu's row opens.
+    if (selectedEdges.size) {
+      event.preventDefault();
+      event.stopPropagation();
+      void deleteSelectedConnectors();
+      return;
+    }
+    // The picked set answers next, exactly as it does in the menu; with no
     // selection the card the key was pressed in is the one it would delete.
     const focusedCard = event.target instanceof Element ? event.target.closest('.wb-card') : null;
     const focusedAnchor = focusedCard ? model.notes[Number(focusedCard.dataset.note)]?.anchor : null;
@@ -11529,6 +11538,277 @@ export function createWorldbuildPanel({ app, root }) {
     app.toast(`Reversed: “${endpointTitle(edge.to)}” ${inverse.label.toLowerCase()} “${endpointTitle(edge.from)}”`, 'ok', 1800);
   }
 
+  /**
+   * The picked wires whose bond the canvas owns: canvas bonds and group
+   * bonds. A prose link is drawn by the markdown and the outline spine by the
+   * heading tree, so neither can be deleted from the record.
+   */
+  function deletableConnectorRows() {
+    if (!model) return [];
+    const rows = [];
+    const seen = new Set();
+    for (const edge of connectorList(model, groups, relations, bondNotes)) {
+      if (!selectedEdges.has(connectorKey(edge))) continue;
+      if (edge.kind !== 'bond' && edge.kind !== 'group') continue;
+      const forward = relationKey(edge.from, edge.to);
+      const reverse = relationKey(edge.to, edge.from);
+      const stored = forward in relations ? forward : reverse in relations ? reverse : null;
+      if (!stored || seen.has(stored)) continue;
+      seen.add(stored);
+      rows.push({ edge, stored });
+    }
+    return rows;
+  }
+
+  /**
+   * Delete the picked relationship curves. One curve goes at once; more than
+   * one asks first and names every bond it would take. The bonds and their
+   * notes are one canvas step, so one undo restores all of them.
+   */
+  async function deleteSelectedConnectors() {
+    if (!model || !currentPath || !selectedEdges.size) return;
+    const picked = connectorList(model, groups, relations, bondNotes)
+      .filter((edge) => selectedEdges.has(connectorKey(edge)));
+    const rows = deletableConnectorRows();
+    const skipped = picked.length - rows.length;
+    if (!rows.length) {
+      const outlineOnly = picked.every((edge) => edge.kind === 'contains');
+      app.toast(outlineOnly
+        ? 'The outline spine follows the heading tree — move or delete the card instead'
+        : 'Prose links are drawn by the markdown — remove the link in the note instead', 'info', 3400);
+      announce(outlineOnly ? 'Nothing to delete: the outline follows the heading tree' : 'Nothing to delete: those wires are prose links');
+      return;
+    }
+    const labels = rows.map(({ edge }) => {
+      const kind = relationKind(edge.relation) ?? relationOf(relations, edge.from, edge.to);
+      return `“${endpointTitle(edge.from)}” ${kind.label.toLowerCase()} “${endpointTitle(edge.to)}”${edge.note ? ' — with its bond note' : ''}`;
+    });
+    if (rows.length > 1) {
+      const confirmed = await askConfirm({
+        title: `Delete ${rows.length} relationship curves?`,
+        message: `Their bonds and bond notes leave the canvas. One undo restores every one.${skipped ? ` ${skipped} picked wire${skipped === 1 ? ' is' : 's are'} drawn by the prose or the outline and ${skipped === 1 ? 'stays' : 'stay'}.` : ''}`,
+        confirmLabel: `Delete ${rows.length}`,
+        items: labels,
+      });
+      if (!confirmed) {
+        announce('Delete cancelled');
+        return;
+      }
+    }
+    const pairs = rows.map(({ edge }) => ({ from: edge.from, to: edge.to }));
+    let removed = 0;
+    step(() => {
+      const next = removeBonds(relations, bondNotes, pairs);
+      if (!next.removed) return;
+      const saved = app.saveWorldBonds(currentPath, next.relations, next.bondNotes);
+      relations = saved?.relations ?? next.relations;
+      bondNotes = saved?.bondNotes ?? next.bondNotes;
+      removed = next.removed;
+      selectedEdges = new Set();
+      isolatedAnchors = null;
+      syncConnectorUi();
+      syncSearchUi();
+      drawEdges();
+      build();
+    }, `Delete ${rows.length} relationship curve${rows.length === 1 ? '' : 's'}`);
+    if (!removed) {
+      app.toast('Those bonds were already gone', 'info', 2000);
+      return;
+    }
+    const message = `Deleted ${removed} relationship curve${removed === 1 ? '' : 's'}${skipped ? ` — ${skipped} prose or outline wire${skipped === 1 ? '' : 's'} left alone` : ''}`;
+    app.toast(message, 'ok', 2400);
+    announce(message);
+  }
+
+  /**
+   * Move one end of a canvas or group bond onto another card or group, from
+   * the connector menu's Retarget submenu. The bond keeps its kind, direction
+   * and note, its routing override follows it, and the whole change is one
+   * undo step.
+   */
+  function retargetConnector(edge, end, target) {
+    if (!model || !currentPath || !edge || !target) return;
+    if (end !== 'from' && end !== 'to') return;
+    const moving = end === 'from' ? edge.from : edge.to;
+    const fixed = end === 'from' ? edge.to : edge.from;
+    if (target === moving) return;
+    if (target === fixed) {
+      app.toast('A curve needs two different ends', 'warn', 2200);
+      return;
+    }
+    if (relationKey(fixed, target) in relations || relationKey(target, fixed) in relations) {
+      app.toast(
+        `“${endpointTitle(fixed)}” and “${endpointTitle(target)}” already have an asserted relationship — delete it first to retarget this curve`,
+        'info',
+        3600,
+      );
+      return;
+    }
+    if (!fixed.startsWith('group:') && !target.startsWith('group:') && proseLinkBetween(model, fixed, target)) {
+      app.toast(
+        `“${endpointTitle(fixed)}” and “${endpointTitle(target)}” already share a markdown link — its relationship belongs on that wire`,
+        'info',
+        3400,
+      );
+      return;
+    }
+    const oldKey = connectorKey(edge);
+    let nextKey = oldKey;
+    let moved = null;
+    step(() => {
+      moved = retargetBond(relations, bondNotes, edge.from, edge.to, end, target);
+      if (!moved) return;
+      const saved = app.saveWorldBonds(currentPath, moved.relations, moved.bondNotes);
+      relations = saved?.relations ?? moved.relations;
+      bondNotes = saved?.bondNotes ?? moved.bondNotes;
+      nextKey = `${edge.kind}:${moved.from}->${moved.to}`;
+      // A curve's own elbow, arrow and cut choices belong to the curve, so
+      // they move with its end rather than staying on a line that is gone.
+      const edges = { ...(routing.edges ?? {}) };
+      if (edges[oldKey]) {
+        edges[nextKey] = edges[oldKey];
+        delete edges[oldKey];
+        routing = normalizeRouting({ ...routing, edges });
+        app.saveWorldRouting?.(currentPath, routing);
+      }
+      selectedEdges = new Set([nextKey]);
+      syncConnectorUi();
+      drawEdges();
+      build();
+    }, `Retarget “${endpointTitle(moving)}” to “${endpointTitle(target)}”`);
+    if (!moved) {
+      app.toast('That curve could not be retargeted — its new pair already has a bond', 'warn', 2800);
+      return;
+    }
+    const message = `Retargeted the ${end === 'from' ? 'start' : 'end'}: “${endpointTitle(moving)}” → “${endpointTitle(target)}”`;
+    app.toast(message, 'ok', 2400);
+    announce(message);
+  }
+
+  /**
+   * The picker behind Retarget: every other card and group, in canvas order,
+   * leaving out any target that already carries a bond or prose link with the
+   * end that stays. Choosing one moves the curve's end in one undoable step.
+   */
+  function openRetargetPicker(edge, end) {
+    if (!model || !currentPath || !edge) return;
+    if (edge.kind !== 'bond' && edge.kind !== 'group') {
+      app.toast(edge.kind === 'contains'
+        ? 'The outline spine follows the heading tree — move the card instead'
+        : 'A prose wire follows its markdown link — edit the link in the note instead', 'info', 3400);
+      return;
+    }
+    const moving = end === 'from' ? edge.from : edge.to;
+    const fixed = end === 'from' ? edge.to : edge.from;
+    const movingLabel = end === 'from' ? 'start' : 'end';
+    const notes = model.notes ?? [];
+    const bonded = (anchor) => relationKey(fixed, anchor) in relations || relationKey(anchor, fixed) in relations;
+    const proseBound = (anchor) => !fixed.startsWith('group:')
+      && !anchor.startsWith('group:')
+      && Boolean(proseLinkBetween(model, fixed, anchor));
+    const cards = readingOrder(notes
+      .map((note, index) => ({ key: note.anchor, ...rectOf(index) }))
+      .filter((entry) => entry.key !== moving
+        && entry.key !== fixed
+        && !isGroupHidden(entry.key)
+        && !bonded(entry.key)
+        && !proseBound(entry.key)))
+      .map((anchor) => ({
+        anchor,
+        title: noteTitle(anchor),
+        type: nodeTypeOf(nodeTypes, anchor).label,
+        section: 'Cards',
+      }));
+    const groupRows = readingOrder(Object.values(groups ?? {})
+      .filter((group) => !hasCollapsedAncestor(group.id)
+        && groupEndpoint(group.id) !== fixed
+        && groupEndpoint(group.id) !== moving
+        && !bonded(groupEndpoint(group.id)))
+      .map((group) => {
+        const rect = groupDisplayRect(group);
+        return rect ? { key: group.id, x: rect.x, y: rect.y } : null;
+      })
+      .filter(Boolean))
+      .map((id) => ({
+        anchor: groupEndpoint(id),
+        title: groups[id]?.name || 'Group',
+        type: 'Group',
+        section: 'Groups',
+      }));
+    const targets = [...cards, ...groupRows];
+    const movingName = `“${endpointTitle(moving)}”`;
+    const fixedName = `“${endpointTitle(fixed)}”`;
+    const squash = (value) => String(value).toLowerCase().replace(/[^a-z0-9]/g, '');
+    const anchorBox = menuEl?.getBoundingClientRect() ?? null;
+    closeMenu({ returnFocus: false });
+    const picker = filteredPicker({
+      searchClass: 'wb-forge-search wb-relate-search',
+      searchLabel: `Move the ${movingLabel} of the curve from ${movingName} to which card?`,
+      placeholder: 'Find a card or group…',
+      listClass: 'wb-relate-list',
+      listId: 'wb-retarget-listbox',
+      listLabel: 'Retarget targets in canvas order',
+      sectionClass: 'wb-relate-section',
+      emptyClass: 'wb-relate-empty',
+      emptyText: 'No card matches that.',
+      rowsFor: (query) => {
+        const terms = query.trim().toLowerCase().split(/\s+/).map(squash).filter(Boolean);
+        return targets.filter((row) => {
+          if (!terms.length) return true;
+          const text = squash(`${row.title} ${row.type} ${row.anchor}`);
+          return terms.every((term) => text.includes(term));
+        });
+      },
+      rowClass: () => 'wb-relate-row',
+      optionId: (row, index) => `wb-retarget-option-${index}`,
+      rowAttrs: (row) => ({
+        title: `Move this curve’s ${movingLabel} from ${movingName} to “${row.title}”`,
+        dataset: { target: row.anchor },
+      }),
+      rowContents: (row, index) => [
+        el('span', { class: 'wb-relate-number', 'aria-hidden': 'true', text: index < 9 ? String(index + 1) : '' }),
+        el('span', { class: 'wb-relate-name', text: row.title }),
+        el('span', { class: 'wb-relate-type', text: row.type }),
+      ],
+      onChoose: (row) => {
+        closeMenu({ returnFocus: false });
+        retargetConnector(edge, end, row.anchor);
+      },
+    });
+    const panel = el('div', {
+      class: 'wb-menu wb-relate',
+      role: 'dialog',
+      'aria-label': `Retarget the ${movingLabel} of the curve from ${movingName}`,
+    }, [
+      el('div', { class: 'wb-relate-head' }, [
+        el('div', { class: 'wb-menu-label', text: `Move the ${movingLabel} from ${movingName}` }),
+        el('span', { class: 'wb-relate-step', text: `The other end stays ${fixedName}` }),
+      ]),
+      picker.search,
+      picker.list,
+      el('div', { class: 'wb-relate-hint' }, [
+        el('span', { text: 'Enter chooses' }),
+        el('span', { text: '1–9 picks' }),
+        el('span', { text: '↑↓ move' }),
+        el('span', { text: 'Esc cancels' }),
+      ]),
+    ]);
+    menuEl = panel;
+    panel._cancelAnnounce = 'Retarget cancelled';
+    document.body.append(panel);
+    panel.style.maxHeight = `${Math.max(240, Math.min(520, window.innerHeight - 24))}px`;
+    picker.refresh();
+    const box = stage.getBoundingClientRect();
+    const atX = anchorBox ? anchorBox.right + 8 : box.left + 24;
+    const atY = anchorBox ? anchorBox.top : box.top + 24;
+    panel.style.left = `${Math.max(8, Math.min(atX, window.innerWidth - panel.offsetWidth - 8))}px`;
+    panel.style.top = `${Math.max(8, Math.min(atY, window.innerHeight - panel.offsetHeight - 8))}px`;
+    document.addEventListener('pointerdown', dismissMenu, true);
+    document.addEventListener('keydown', escapeMenu, true);
+    focusMenuStart(panel);
+    announce(`Move the ${movingLabel} of this curve to which card? ${targets.length} targets, in canvas order.`);
+  }
+
   /** Set one routing preference on every selected connector, or clear it. */
   function setSelectedConnectorRouting(kind, value) {
     if (!currentPath || !selectedEdges.size) return;
@@ -11706,6 +11986,45 @@ export function createWorldbuildPanel({ app, root }) {
         onclick: () => openBondNoteEditor(edge),
       }));
     }
+
+    // A canvas or group bond's ends are the canvas's to move. A prose wire's
+    // ends are written in the note and an outline wire's in the heading tree,
+    // so the submenu explains that rather than offering a change it cannot make.
+    const retargetable = edge.kind === 'bond' || edge.kind === 'group';
+    const retargetItems = [
+      el('button', {
+        class: 'wb-menu-item', type: 'button', text: `Start — “${fromTitle}”`,
+        title: `Move this curve’s start from “${fromTitle}” to another card or group`,
+        onclick: () => openRetargetPicker(edge, 'from'),
+      }),
+      el('button', {
+        class: 'wb-menu-item', type: 'button', text: `End — “${toTitle}”`,
+        title: `Move this curve’s end from “${toTitle}” to another card or group`,
+        onclick: () => openRetargetPicker(edge, 'to'),
+      }),
+    ];
+    const retargetTrigger = submenuItem('Retarget', retargetItems, retargetable ? '' : (edge.kind === 'contains' ? 'Outline' : 'Prose'));
+    if (!retargetable) {
+      disableSubmenu(retargetTrigger, edge.kind === 'contains'
+        ? 'The outline spine follows the heading tree — move the card instead'
+        : 'A prose wire follows its markdown link — edit the link instead');
+    }
+    items.push(retargetTrigger);
+
+    const deletable = deletableConnectorRows();
+    items.push(el('button', {
+      class: 'wb-menu-item', type: 'button',
+      text: deletable.length > 1 ? `Delete ${deletable.length} relationship curves` : 'Delete relationship curve',
+      title: deletable.length
+        ? (deletable.length > 1
+          ? 'Remove the picked bonds and their notes — one undo restores them all'
+          : 'Remove this bond and its note — one undo restores it')
+        : edge.kind === 'contains'
+          ? 'The outline spine follows the heading tree — move or delete the card instead'
+          : 'Prose links are drawn by the markdown — remove the link in the note instead',
+      disabled: deletable.length ? undefined : true,
+      onclick: () => { closeMenu(); void deleteSelectedConnectors(); },
+    }));
 
     const eff = effectiveRouting(routing, key);
     const selectedCount = selectedEdges.size;
