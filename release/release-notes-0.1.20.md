@@ -1,0 +1,8 @@
+Macusanite 0.1.20. Relationships can transform and convert, a curve can be moved or removed, and Save appears only when there is something to save.
+
+## Highlights
+- **Transformations and conversions.** Five relationship kinds join the palette: **Transforms**, **Transforms Into** / **Transforms From**, and **Converts Into** / **Converts From**. The into/from pairs are inverses, so a wire reads correctly from either end, and each kind carries the same weight and styling as the other strong bonds.
+- **Retarget a curve.** Right-click a canvas or group bond and choose **Retarget → Start** or **End**, then pick another card or group. The bond keeps its kind, direction, note and per-curve routing, and the selection follows it to its new key. Prose links and outline wires are left alone because their ends come from the markdown and the heading tree.
+- **Delete relationship curves.** Select one or more wires and press **Delete** or **Backspace**, or use **Delete relationship curve** in the connector menu. One curve goes at once; several ask first and name every relationship and both of its nodes. Prose and outline wires are never removed this way — their source is the note or the outline.
+- **One undo for each.** Retargeting and deleting curves are each a single canvas step, so one Ctrl+Z restores every bond and bond note involved.
+- **Save only when needed.** The reader, editor and canvas toolbars now hide Save while the vein matches the file on disk and show it as soon as the draft differs. It hides again after a save or an autosave; the unsaved dot and the menu's Save command still work as before.
