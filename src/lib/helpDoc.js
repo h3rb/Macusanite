@@ -78,7 +78,7 @@ Reading:
 
 * Clicking a **wiki link** opens its vein and scrolls to the named section when the link includes one. A link to a vein that does not exist yet appears as a **ghost**, which has a dotted underline and a \`＋\` badge, and clicking it creates the vein in the current chamber and opens it.
 * \`Ctrl+K\` opens **quick jump**, where typing any part of a path scores every vein by name, path and subsequence, so \`fm\` can find \`Fieldwork/Macusanite\`.
-* The **backlinks** list at the foot of a document names every vein that links to it, together with the section that contains the link.
+* A **table of contents** ribbon sits against the right edge of the reader, with one tick per heading and the tick for the section in view lit. Hovering it, or tabbing to it and pressing \`Enter\`, opens the full list, and clicking a section scrolls to it. The editor and the canvas do not show the ribbon.
 * Web links open in the system browser and never inside the vault window.
 
 Editing:

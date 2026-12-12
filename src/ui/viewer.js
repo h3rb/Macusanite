@@ -30,6 +30,33 @@ export function createViewer({ app, root }) {
   const head = el('div', { class: 'viewer-head' });
   const body = el('article', { class: 'markdown-body', id: 'document-body' });
   const foot = el('div', { class: 'viewer-foot' });
+  // The table of contents ribbon: a column of ticks in the reader's right
+  // gutter, one per heading, which opens into the full list on hover or focus.
+  // It is sticky, so it stays in view while the document scrolls under it.
+  const tocTicks = el('span', { class: 'toc-ticks', 'aria-hidden': 'true' });
+  const tocHandle = el('button', {
+    class: 'toc-handle',
+    type: 'button',
+    'aria-label': 'Table of contents',
+    title: 'Table of contents',
+    onclick: () => {
+      tocRail.classList.remove('is-dismissed');
+      tocRail.classList.toggle('is-open');
+    },
+  }, [tocTicks]);
+  const tocPanel = el('nav', { class: 'toc-panel', 'aria-label': 'Table of contents' });
+  const tocRail = el('div', { class: 'toc-rail hidden' }, [tocHandle, tocPanel]);
+  tocRail.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    tocRail.classList.remove('is-open');
+    // Hover alone would hold the panel open under the pointer: keep it shut
+    // until the pointer leaves the rail.
+    tocRail.classList.add('is-dismissed');
+    if (tocRail.contains(document.activeElement)) document.activeElement.blur();
+  });
+  tocRail.addEventListener('pointerleave', () => tocRail.classList.remove('is-dismissed'));
+  // Keyboard focus opens the panel through CSS, so a mouse click is free to
+  // toggle the pinned state: the first click opens, the second closes.
   // The editor's two faces: the source alone ("Code Editing"), or the source
   // with its rendered document beside it ("Visual Editing") — source on the
   // left, preview on the right. The Visual/Code switch in the toolbar is the
@@ -210,7 +237,7 @@ export function createViewer({ app, root }) {
   ]);
 
   const world = el('div', { class: 'world-view hidden' });
-  root.append(head, body, world, editor, foot);
+  root.append(head, tocRail, body, world, editor, foot);
 
   const worldPanel = createWorldbuildPanel({ app, root: world });
   const textarea = textareaEl;
@@ -264,6 +291,7 @@ export function createViewer({ app, root }) {
     clear(head);
     clear(body).append(emptyState);
     clear(foot);
+    renderToc(false);
     root.classList.remove('is-world');
     foot.classList.remove('hidden');
     clearHits();
@@ -508,6 +536,9 @@ export function createViewer({ app, root }) {
     if (inWorld) worldPanel.render(doc);
     await renderMermaidIn(body, rendered.mermaid, app.mermaid);
     body.classList.add('rendered');
+    // The ribbon is the reader's: the source editor and the canvas each work
+    // the same text another way, so neither shows it.
+    renderToc(mode === 'read', doc.path);
     // A re-render (colour change, save, external edit) keeps the reader's hits.
     if (hitTerms.length) applyHits({ keepIndex: true });
     // Coming back from the canvas, the reader lands where they left the page.
@@ -519,6 +550,21 @@ export function createViewer({ app, root }) {
     if (textarea.value !== text) textarea.value = text;
     paintLockedSource();
     scheduleVisualPreview();
+  }
+
+  /** Bring a heading to the top of the page and flash it. */
+  function revealTarget(target) {
+    if (!target) return;
+    const jump = () => target.scrollIntoView({ block: 'start', behavior: 'auto' });
+    jump();
+    // Mermaid diagrams and webfonts settle a frame later and shift the layout,
+    // which would otherwise leave the anchor just below the viewport.
+    requestAnimationFrame(() => {
+      jump();
+      requestAnimationFrame(jump);
+    });
+    target.classList.add('anchor-flash');
+    setTimeout(() => target.classList.remove('anchor-flash'), 1400);
   }
 
   /** Scroll a section anchor into view after a wiki-link navigation. */
@@ -533,17 +579,130 @@ export function createViewer({ app, root }) {
       app.toast(`No section "${anchor}" in this vein`, 'warn');
       return;
     }
+    revealTarget(target);
+  }
 
-    const jump = () => target.scrollIntoView({ block: 'start', behavior: 'auto' });
-    jump();
-    // Mermaid diagrams and webfonts settle a frame later and shift the layout,
-    // which would otherwise leave the anchor just below the viewport.
-    requestAnimationFrame(() => {
-      jump();
-      requestAnimationFrame(jump);
+  /* --------------------------------------------------- table of contents -- */
+
+  let tocEntries = [];
+  let tocActive = -1;
+  let tocFrame = 0;
+
+  /** Highlight the tick and the row of one heading, and only that heading. */
+  function setTocActive(index) {
+    if (index === tocActive) return;
+    tocActive = index;
+    tocEntries.forEach((entry, i) => {
+      const current = i === index;
+      entry.tick.classList.toggle('is-current', current);
+      entry.row.classList.toggle('is-current', current);
+      if (current) entry.row.setAttribute('aria-current', 'true');
+      else entry.row.removeAttribute('aria-current');
     });
-    target.classList.add('anchor-flash');
-    setTimeout(() => target.classList.remove('anchor-flash'), 1400);
+  }
+
+  /** Index of the heading the reader is on: the last one above the page top. */
+  function currentTocIndex() {
+    const nodes = body.querySelectorAll('.md-heading');
+    if (!nodes.length) return -1;
+    // At the foot of the page the last heading wins, so the ribbon never reads
+    // as an earlier section than the one that fills the view.
+    if (root.scrollTop + root.clientHeight >= root.scrollHeight - 8) {
+      return nodes.length - 1;
+    }
+    const threshold = root.getBoundingClientRect().top + 90;
+    let current = 0;
+    for (let i = 0; i < nodes.length; i += 1) {
+      if (nodes[i].getBoundingClientRect().top <= threshold) current = i;
+    }
+    return current;
+  }
+
+  function syncTocActive() {
+    if (tocRail.classList.contains('hidden')) return;
+    setTocActive(currentTocIndex());
+  }
+
+  root.addEventListener('scroll', () => {
+    if (tocFrame) return;
+    tocFrame = requestAnimationFrame(() => {
+      tocFrame = 0;
+      syncTocActive();
+    });
+  }, { passive: true });
+
+  /** Open the panel with the section in view already on screen. */
+  function revealActiveTocRow() {
+    const list = tocPanel.querySelector('.toc-list');
+    const row = tocEntries[currentTocIndex()]?.row;
+    if (!list || !row) return;
+    list.scrollTop = Math.max(0, row.offsetTop - list.clientHeight / 2 + row.offsetHeight / 2);
+  }
+  tocRail.addEventListener('pointerenter', revealActiveTocRow);
+  tocRail.addEventListener('focusin', revealActiveTocRow);
+  // A pinned panel closes when the reader clicks the page again.
+  root.addEventListener('pointerdown', (event) => {
+    if (!tocRail.contains(event.target)) tocRail.classList.remove('is-open');
+  });
+
+  /**
+   * Rebuild the ribbon from the headings the page now shows. It is read from
+   * the rendered document rather than from the index, so every tick points at
+   * a heading that is really on the page.
+   */
+  function renderToc(visible, path = '') {
+    tocEntries = [];
+    tocActive = -1;
+    tocRail.classList.remove('is-open', 'is-dismissed');
+    clear(tocTicks);
+    clear(tocPanel);
+
+    const nodes = visible ? [...body.querySelectorAll('.md-heading')] : [];
+    tocRail.classList.toggle('hidden', nodes.length === 0);
+    root.classList.toggle('has-toc', nodes.length > 0);
+    if (!nodes.length) return;
+
+    const base = Math.min(...nodes.map((node) => Number(node.tagName.slice(1)) || 1));
+    // Fill the pane for a short outline and tighten the gaps for a long one,
+    // so the ribbon never runs past the reader.
+    const room = Math.max(160, root.clientHeight - 120);
+    const gap = Math.max(1, Math.min(5, Math.floor((room - nodes.length * 2) / Math.max(1, nodes.length - 1))));
+    tocTicks.style.gap = `${gap}px`;
+
+    tocPanel.append(el('p', { class: 'toc-title', text: 'Table of contents' }));
+    const list = el('div', { class: 'toc-list' });
+
+    nodes.forEach((node, index) => {
+      const step = Math.max(0, (Number(node.tagName.slice(1)) || 1) - base);
+      const text = node.querySelector('.md-heading-text')?.textContent?.trim() || node.id;
+      // Each heading keeps its own section colour: a faint 10% behind its row,
+      // half strength on its tick, and the full colour on the row in view.
+      const color = path
+        ? app.colorFor('section', { path, anchor: node.id, name: text })
+        : app.colorFor('section', { anchor: node.id, name: text });
+      const tick = el('span', {
+        class: 'toc-tick',
+        style: `width:${Math.max(12, 28 - step * 3)}px;--toc-color:${color}`,
+      });
+      const row = el('button', {
+        class: 'toc-row',
+        type: 'button',
+        text,
+        title: text,
+        style: `padding-left:${10 + Math.min(step, 6) * 12}px;--toc-color:${color}`,
+        onclick: () => {
+          tocRail.classList.remove('is-open');
+          row.blur();
+          revealTarget(node);
+          setTocActive(index);
+        },
+      });
+      tocTicks.append(tick);
+      list.append(row);
+      tocEntries.push({ tick, row });
+    });
+    tocPanel.append(list);
+    requestAnimationFrame(syncTocActive);
   }
 
   /** Remember where the reader was, so Back can return them there. */
