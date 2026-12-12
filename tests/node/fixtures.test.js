@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { sampleVaultFiles } from '../../src/lib/fixtures.js';
 import { parseNotes, canvasSnapshot, canvasHealth, cleanHistoryStack, cleanAnnotations, normalizeRouting, progressionColumns, layoutProgressionColumns, rectsOverlap } from '../../src/lib/worldbuild.js';
+import { extractHeadings } from '../../src/lib/graph.js';
 
 test('the sample vault ships a working Worldbuilding canvas on Home', () => {
   const files = sampleVaultFiles();
@@ -190,6 +191,26 @@ test('the sample vault ships a working Worldbuilding canvas on Home', () => {
     const snap = JSON.parse(entry.snap);
     assert.equal(entry.snap, canvasSnapshot(snap), 'snapshots are canonical');
     for (const anchor of Object.keys(snap.positions)) assert.ok(anchors.has(anchor));
+  }
+});
+
+test('every sample section colour points at a heading that exists', () => {
+  const files = sampleVaultFiles();
+  const { sections } = JSON.parse(files['.macusanite/colors.json']);
+  const headings = new Map(
+    Object.entries(files)
+      .filter(([path]) => path.endsWith('.md'))
+      .map(([path, text]) => [path, new Set(extractHeadings(text).map((heading) => heading.anchor))]),
+  );
+
+  assert.ok(Object.keys(sections).length > 0, 'the sample colours its sections');
+  for (const key of Object.keys(sections)) {
+    const split = key.indexOf('#');
+    const path = key.slice(0, split);
+    const anchor = key.slice(split + 1);
+    assert.ok(split > 0 && anchor, `section colour is path#anchor: ${key}`);
+    assert.ok(headings.has(path), `section colour names a sample vein: ${key}`);
+    assert.ok(headings.get(path).has(anchor), `section colour points at a heading: ${key}`);
   }
 });
 
